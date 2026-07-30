@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>P2P Dosya Transfer</title>
+  <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
+  <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
+</head>
+<body class="bg-zinc-950 text-zinc-100 min-h-screen flex items-center justify-center p-4">
+
+<!-- ═══ ANA SAYFA ═══ -->
+<div id="homePage" class="w-full max-w-md text-center space-y-6 hidden">
+  <h1 class="text-3xl font-bold tracking-tight">P2P Dosya Transfer</h1>
+  <p class="text-zinc-500 text-sm">Güvenli link oluştur, sadece linke sahip olanlar bağlansın.</p>
+  <button id="createBtn"
+    class="px-6 py-3 bg-blue-600 hover:bg-blue-500 rounded-xl font-semibold transition w-full">
+    Oda Oluştur
+  </button>
+</div>
+
+<!-- ═══ ODA SAYFASI ═══ -->
+<div id="roomPage" class="w-full max-w-2xl space-y-6 hidden">
+  <h1 class="text-3xl font-bold text-center tracking-tight">P2P Dosya Transfer</h1>
+
+  <!-- Link paylaş -->
+  <div class="bg-zinc-900 border border-zinc-800 rounded-xl px-4 py-3 flex items-center gap-2">
+    <input id="roomLink" readonly
+      class="flex-1 bg-transparent text-sm text-zinc-300 outline-none truncate">
+    <button id="qrBtn"
+      class="px-3 py-1.5 text-xs bg-zinc-800 hover:bg-zinc-700 rounded-lg transition shrink-0">
+      QR
+    </button>
+    <button id="copyBtn"
+      class="px-3 py-1.5 text-xs bg-zinc-800 hover:bg-zinc-700 rounded-lg transition shrink-0">
+      Kopyala
+    </button>
+  </div>
+
+  <!-- QR Code -->
+  <div id="qrWrap" class="hidden flex justify-center">
+    <div class="bg-white rounded-2xl p-4 inline-block">
+      <div id="qrCode"></div>
+    </div>
+  </div>
+
+  <!-- Durum -->
+  <div id="status" class="text-center">
+    <p class="text-zinc-600 text-sm">Karşı taraf bekleniyor...</p>
+  </div>
+
+  <!-- Dosya seç/bırak alanı — her zaman görünür -->
+  <div id="dropZone"
+    class="border-2 border-dashed border-zinc-700 rounded-2xl p-8 text-center cursor-pointer
+           hover:border-blue-500 hover:bg-zinc-900 transition-colors">
+    <svg class="mx-auto mb-3 w-10 h-10 text-zinc-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+      <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"
+        d="M12 16V4m0 0L8 8m4-4l4 4M4 17v2a1 1 0 001 1h14a1 1 0 001-1v-2"/>
+    </svg>
+    <p class="text-zinc-400 mb-3">Dosyaları sürükle & bırak</p>
+    <button id="pickBtn"
+      class="px-5 py-2.5 bg-blue-600 hover:bg-blue-500 rounded-xl font-semibold transition text-sm">
+      Dosya Seç
+    </button>
+    <input id="fileInput" type="file" multiple class="hidden">
+  </div>
+
+  <!-- Seçilen dosyalar + gönder -->
+  <div id="staged" class="hidden space-y-3">
+    <h3 class="text-sm font-semibold text-zinc-400">Seçilen Dosyalar</h3>
+    <div id="stagedList" class="space-y-1"></div>
+    <button id="sendBtn"
+      class="w-full px-5 py-3 bg-green-600 hover:bg-green-500 rounded-xl font-semibold transition disabled:opacity-40 disabled:cursor-not-allowed">
+      Gönder
+    </button>
+  </div>
+
+  <!-- Transfers -->
+  <div id="transfers" class="space-y-2"></div>
+</div>
+
+<script>
+const path = location.pathname;
+const roomMatch = path.match(/^\/room\/([a-z0-9-]+)$/i);
+const roomId = roomMatch ? roomMatch[1] : null;
+
+if (roomId) { document.getElementById("roomPage").classList.remove("hidden"); initRoom(roomId); }
+else { document.getElementById("homePage").classList.remove("hidden"); }
+
+document.getElementById("createBtn").addEventListener("click", async () => {
+  const res = await fetch("/create-room", { method: "POST" });
+  const { roomId } = await res.json();
+  location.href = `/room/${roomId}`;
+});
+
+function initRoom(roomId) {
+  const roomLink = document.getElementById("roomLink");
+  const copyBtn = document.getElementById("copyBtn");
+  const qrBtn = document.getElementById("qrBtn");
+  const qrWrap = document.getElementById("qrWrap");
+  const qrCodeEl = document.getElementById("qrCode");
+  const statusEl = document.getElementById("status");
+  const dropZone = document.getElementById("dropZone");
+  const pickBtn = document.getElementById("pickBtn");
+  const fileInput = document.getElementById("fileInput");
+  const stagedEl = document.getElementById("staged");
+  const stagedList = document.getElementById("stagedList");
+  const sendBtn = document.getElementById("sendBtn");
+  const transfersEl = document.getElementById("transfers");
+
+  roomLink.value = location.href;
+  copyBtn.addEventListener("click", () => {
+    navigator.clipboard.writeText(location.href);
+    copyBtn.textContent = "Kopyalandı!";
+    setTimeout(() => copyBtn.textContent = "Kopyala", 1500);
+  });
+
+  const qr = qrcode(0, "M");
+  qr.addData(location.href);
+  qr.make();
+  qrCodeEl.innerHTML = qr.createSvgTag({ cellSize: 6, margin: 0 });
+  qrBtn.addEventListener("click", () => qrWrap.classList.toggle("hidden"));
+
+  let myId = null;
+  let peerIds = [];
+  let stagedFiles = [];
+  const peerConnections = {};
+  const incomingFiles = {};
+
+  // ─── WebSocket ───
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const ws = new WebSocket(`${proto}://${location.host}`);
+  ws.onopen = () => ws.send(JSON.stringify({ type: "join", roomId }));
+  ws.onmessage = (e) => {
+    const msg = JSON.parse(e.data);
+    switch (msg.type) {
+      case "id": myId = msg.id; break;
+      case "peers":
+        peerIds = msg.peers.filter(p => p !== myId);
+        updateStatus();
+        break;
+      case "offer": handleOffer(msg); break;
+      case "answer": handleAnswer(msg); break;
+      case "ice-candidate": handleIce(msg); break;
+    }
+  };
+
+  function wsSend(msg) { ws.send(JSON.stringify(msg)); }
+
+  function updateStatus() {
+    if (peerIds.length === 0) {
+      statusEl.innerHTML = '<p class="text-zinc-600 text-sm">Karşı taraf bekleniyor...</p>';
+      sendBtn.disabled = true;
+    } else {
+      statusEl.innerHTML = `<p class="text-green-500 text-sm">
+        <span class="inline-block w-2 h-2 rounded-full bg-green-500 mr-1"></span>
+        ${peerIds.length} kullanıcı bağlı</p>`;
+      sendBtn.disabled = stagedFiles.length === 0;
+    }
+  }
+
+  // ─── Dosya seçme ───
+  pickBtn.addEventListener("click", (e) => { e.stopPropagation(); fileInput.click(); });
+  dropZone.addEventListener("click", () => fileInput.click());
+  dropZone.addEventListener("dragover", e => { e.preventDefault(); dropZone.classList.add("border-blue-500","bg-zinc-900"); });
+  dropZone.addEventListener("dragleave", () => dropZone.classList.remove("border-blue-500","bg-zinc-900"));
+  dropZone.addEventListener("drop", e => {
+    e.preventDefault();
+    dropZone.classList.remove("border-blue-500","bg-zinc-900");
+    addStagedFiles(e.dataTransfer.files);
+  });
+  fileInput.addEventListener("change", () => { addStagedFiles(fileInput.files); fileInput.value = ""; });
+
+  function addStagedFiles(filesList) {
+    for (const f of filesList) stagedFiles.push(f);
+    renderStaged();
+  }
+
+  function renderStaged() {
+    if (!stagedFiles.length) { stagedEl.classList.add("hidden"); return; }
+    stagedEl.classList.remove("hidden");
+    stagedList.innerHTML = stagedFiles.map((f, i) => `
+      <div class="flex items-center justify-between bg-zinc-900 border border-zinc-800 rounded-lg px-3 py-2">
+        <span class="text-sm truncate">${esc(f.name)}</span>
+        <div class="flex items-center gap-2 shrink-0 ml-2">
+          <span class="text-xs text-zinc-500">${formatSize(f.size)}</span>
+          <button onclick="window._removeStaged(${i})" class="text-zinc-500 hover:text-red-400 text-lg leading-none">&times;</button>
+        </div>
+      </div>`).join("");
+    sendBtn.disabled = peerIds.length === 0;
+  }
+
+  window._removeStaged = (i) => { stagedFiles.splice(i, 1); renderStaged(); };
+
+  // ─── Gönder butonu ───
+  sendBtn.addEventListener("click", () => {
+    if (!stagedFiles.length || !peerIds.length) return;
+    const filesToSend = [...stagedFiles];
+    stagedFiles = [];
+    renderStaged();
+    for (const peerId of peerIds) sendFilesToPeer(peerId, filesToSend);
+  });
+
+  // ─── WebRTC ───
+  const ICE = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }] };
+  const CHUNK = 64 * 1024;
+
+  function getOrCreatePC(peerId, initiator) {
+    const existing = peerConnections[peerId];
+    if (existing && existing.pc.signalingState !== "closed") return existing;
+
+    const pc = new RTCPeerConnection(ICE);
+    const entry = { pc, dc: null, ready: false, queue: [] };
+    peerConnections[peerId] = entry;
+
+    pc.onicecandidate = (e) => {
+      if (e.candidate) wsSend({ type: "ice-candidate", target: peerId, candidate: e.candidate });
+    };
+
+    if (initiator) {
+      const dc = pc.createDataChannel("file", { ordered: true });
+      entry.dc = dc;
+      setupDC(dc, peerId, entry);
+    } else {
+      pc.ondatachannel = (e) => {
+        entry.dc = e.channel;
+        setupDC(e.channel, peerId, entry);
+      };
+    }
+    return entry;
+  }
+
+  function setupDC(dc, peerId, entry) {
+    dc.binaryType = "arraybuffer";
+    dc.onopen = () => {
+      entry.ready = true;
+      // Kuyrukta bekleyen gönderimler
+      for (const fn of entry.queue) fn();
+      entry.queue = [];
+    };
+    dc.onmessage = (e) => {
+      if (typeof e.data === "string") {
+        const msg = JSON.parse(e.data);
+        if (msg.type === "file-meta") {
+          incomingFiles[peerId + msg.id] = { meta: msg, chunks: [], received: 0 };
+          addTransferUI(msg.id, msg.name, msg.size, "download");
+        } else if (msg.type === "file-done") {
+          finalizeDownload(peerId, msg.id);
+        }
+      } else {
+        // Son gelen meta'ya ait chunk
+        const key = Object.keys(incomingFiles).filter(k => k.startsWith(peerId)).pop();
+        if (!key) return;
+        const inc = incomingFiles[key];
+        inc.chunks.push(e.data);
+        inc.received += e.data.byteLength;
+        updateProgress(inc.meta.id, "download", inc.received / inc.meta.size);
+      }
+    };
+  }
+
+  async function sendFilesToPeer(peerId, files) {
+    const entry = getOrCreatePC(peerId, true);
+
+    if (!entry.pc.localDescription) {
+      const offer = await entry.pc.createOffer();
+      await entry.pc.setLocalDescription(offer);
+      wsSend({ type: "offer", target: peerId, sdp: offer });
+    }
+
+    const doSend = async () => {
+      for (const file of files) {
+        const fileId = Math.random().toString(36).slice(2, 10);
+        addTransferUI(fileId, file.name, file.size, "upload");
+
+        entry.dc.send(JSON.stringify({
+          type: "file-meta", id: fileId, name: file.name, size: file.size, mime: file.type
+        }));
+
+        const ab = await file.arrayBuffer();
+        let offset = 0;
+        await new Promise((resolve) => {
+          const pump = () => {
+            while (offset < ab.byteLength) {
+              if (entry.dc.bufferedAmount > 2 * 1024 * 1024) {
+                entry.dc.onbufferedamountlow = () => { entry.dc.onbufferedamountlow = null; pump(); };
+                entry.dc.bufferedAmountLowThreshold = 512 * 1024;
+                return;
+              }
+              const end = Math.min(offset + CHUNK, ab.byteLength);
+              entry.dc.send(ab.slice(offset, end));
+              offset = end;
+              updateProgress(fileId, "upload", offset / ab.byteLength);
+            }
+            entry.dc.send(JSON.stringify({ type: "file-done", id: fileId }));
+            updateProgress(fileId, "upload", 1, true);
+            resolve();
+          };
+          pump();
+        });
+      }
+    };
+
+    if (entry.ready) doSend();
+    else entry.queue.push(doSend);
+  }
+
+  // ─── Signaling ───
+  async function handleOffer(msg) {
+    const entry = getOrCreatePC(msg.from, false);
+    await entry.pc.setRemoteDescription(msg.sdp);
+    const answer = await entry.pc.createAnswer();
+    await entry.pc.setLocalDescription(answer);
+    wsSend({ type: "answer", target: msg.from, sdp: answer });
+  }
+
+  async function handleAnswer(msg) {
+    const entry = peerConnections[msg.from];
+    if (entry) await entry.pc.setRemoteDescription(msg.sdp);
+  }
+
+  async function handleIce(msg) {
+    const entry = peerConnections[msg.from];
+    if (entry) await entry.pc.addIceCandidate(msg.candidate);
+  }
+
+  // ─── Download ───
+  function finalizeDownload(peerId, fileId) {
+    const key = peerId + fileId;
+    const inc = incomingFiles[key];
+    if (!inc) return;
+    const blob = new Blob(inc.chunks, { type: inc.meta.mime || "application/octet-stream" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = inc.meta.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    updateProgress(fileId, "download", 1, true);
+    delete incomingFiles[key];
+  }
+
+  // ─── Transfer UI ───
+  function addTransferUI(fileId, name, size, dir) {
+    const id = `t-${dir}-${fileId}`;
+    let el = document.getElementById(id);
+    if (el) el.remove();
+    el = document.createElement("div");
+    el.id = id;
+    el.className = "bg-zinc-900 border border-zinc-800 rounded-xl px-4 py-3";
+    el.innerHTML = `
+      <div class="flex items-center justify-between mb-1">
+        <span class="text-sm font-medium truncate">${dir === "upload" ? "↑" : "↓"} ${esc(name)}</span>
+        <span class="text-xs text-zinc-500">${formatSize(size)}</span>
+      </div>
+      <div class="w-full bg-zinc-800 rounded-full h-1.5">
+        <div class="bg-blue-500 h-1.5 rounded-full transition-all" style="width:0%" id="${id}-bar"></div>
+      </div>
+      <p class="text-xs text-zinc-500 mt-1" id="${id}-txt">%0</p>`;
+    transfersEl.prepend(el);
+  }
+
+  function updateProgress(fileId, dir, ratio, done) {
+    const id = `t-${dir}-${fileId}`;
+    const bar = document.getElementById(`${id}-bar`);
+    const txt = document.getElementById(`${id}-txt`);
+    if (!bar) return;
+    const pct = Math.round(ratio * 100);
+    bar.style.width = pct + "%";
+    if (done) { bar.classList.replace("bg-blue-500","bg-green-500"); txt.textContent = "Tamamlandı"; }
+    else txt.textContent = `%${pct}`;
+  }
+}
+
+function formatSize(b) {
+  if (b < 1024) return b + " B";
+  if (b < 1048576) return (b / 1024).toFixed(1) + " KB";
+  if (b < 1073741824) return (b / 1048576).toFixed(1) + " MB";
+  return (b / 1073741824).toFixed(2) + " GB";
+}
+function esc(s) { const d = document.createElement("div"); d.textContent = s; return d.innerHTML; }
+</script>
+</body>
+</html>
